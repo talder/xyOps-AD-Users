@@ -1,0 +1,752 @@
+{
+  "type": "xypdf",
+  "description": "xyOps Portable Data Object",
+  "version": "1.0",
+  "xyops": "1.0.3",
+  "items": [
+    {
+      "type": "plugin",
+      "data": {
+        "id": "ad02adusers00001",
+        "title": "AD Users",
+        "enabled": true,
+        "type": "event",
+        "command": "pwsh",
+        "script": "#requires -Version 7.0\n# Copyright (c) 2026 xyOps. All rights reserved.\n<#!\nxyOps Active Directory Users Event Plugin v1.0 (PowerShell 7)\nA comprehensive collection of Active Directory user management action tools (18 tools):\n\nAccount Lifecycle:  Create User, Delete User, Copy User, Rename User, Bulk Import\nAccount State:      Enable Account, Disable Account, Unlock Account, Offboard User\nPassword:           Reset Password, Set Password Options\nGroup Management:   Add to Group, Remove from Group\nAttributes:         Update User, Set Expiration, Move User, Set Profile, Manage Proxy Addresses\n\nSafety:\n- Destructive tools default to dry-run mode (preview changes without executing)\n- Every action emits structured audit data (who, what, when)\n- Multi-target support with per-user success/failure tracking\n\nPrerequisites:\n- ActiveDirectory PowerShell module (RSAT)\n- Domain-joined machine or connectivity to a domain controller\n- Account with Write access to target AD objects\n\nI/O contract:\n- Read one JSON object from STDIN (job), write progress/messages as JSON lines of the\n  form: { \"xy\": 1, ... } to STDOUT.\n- On success, emit: { \"xy\": 1, \"code\": 0, \"data\": <result>, \"description\": \"...\" }\n- On error, emit:   { \"xy\": 1, \"code\": <nonzero>, \"description\": \"...\" } and exit 1.\n\nTest locally:\n  pwsh -NoProfile -ExecutionPolicy Bypass -File .\\adusers.ps1 < job.json\n#>\n\nSet-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n\n#region xyOps Output Helpers\n\nfunction Write-XY {\n  param([hashtable]$Object)\n  $payload = [ordered]@{ xy = 1 }\n  foreach ($k in $Object.Keys) { $payload[$k] = $Object[$k] }\n  [Console]::Out.WriteLine(($payload | ConvertTo-Json -Depth 20 -Compress))\n  [Console]::Out.Flush()\n}\n\nfunction Write-XYProgress {\n  param([double]$Value, [string]$Status)\n  $o = @{ progress = [math]::Round($Value, 4) }\n  if ($Status) { $o.status = $Status }\n  Write-XY $o\n}\n\nfunction Write-XYSuccess {\n  param($Data, [string]$Description, [array]$Files = @())\n  $o = @{ code = 0; data = $Data }\n  if ($Description) { $o.description = $Description }\n  if ($Files.Count -gt 0) { $o.files = $Files }\n  Write-XY $o\n}\n\nfunction Write-XYError {\n  param([int]$Code, [string]$Description)\n  Write-XY @{ code = $Code; description = $Description }\n}\n\nfunction Read-JobFromStdin {\n  $raw = [Console]::In.ReadToEnd()\n  if ([string]::IsNullOrWhiteSpace($raw)) { throw 'No job JSON received on STDIN' }\n  return $raw | ConvertFrom-Json -ErrorAction Stop\n}\n\nfunction Get-Param {\n  param($Params, [string]$Name, $Default = $null)\n  if ($Params.PSObject.Properties.Name -contains $Name) { return $Params.$Name }\n  return $Default\n}\n\n#endregion\n\n#region Module Check\n\nfunction Assert-ActiveDirectoryModule {\n  Write-XYProgress 0.05 'Checking ActiveDirectory module...'\n\n  if (-not (Get-Module -ListAvailable -Name 'ActiveDirectory')) {\n    throw @\"\nActiveDirectory PowerShell module is not installed.\n\nTo install RSAT on Windows 10/11:\n  Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0\n\nOn Windows Server:\n  Install-WindowsFeature RSAT-AD-PowerShell\n\nThe machine must be domain-joined or able to reach a domain controller.\nThe account running xyOps must have Write access to the relevant AD objects.\n\"@\n  }\n\n  Import-Module ActiveDirectory -ErrorAction Stop\n  Write-XYProgress 0.08 'ActiveDirectory module loaded'\n}\n\n#endregion\n\n#region Shared Helpers\n\nfunction Format-ADValue {\n  param($Value, [string]$PropertyName)\n\n  if ($null -eq $Value) { return '-' }\n\n  if ($Value -is [datetime]) {\n    if ($Value.Year -le 1601) { return 'Never' }\n    return $Value.ToString('yyyy-MM-dd HH:mm')\n  }\n\n  if ($Value -is [bool]) {\n    if ($Value) { return 'Yes' } else { return 'No' }\n  }\n\n  if ($Value -is [System.Security.Principal.SecurityIdentifier]) {\n    return $Value.ToString()\n  }\n\n  if ($PropertyName -in @('Manager', 'ManagedBy') -and $Value -is [string] -and $Value -match 'CN=([^,]+)') {\n    return $Matches[1]\n  }\n\n  if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {\n    $items = @($Value)\n    if ($items.Count -eq 0) { return '-' }\n    if ($items.Count -le 3) { return ($items -join ', ') }\n    return \"$($items[0..2] -join ', ') (+$($items.Count - 3) more)\"\n  }\n\n  $str = [string]$Value\n  if ([string]::IsNullOrWhiteSpace($str)) { return '-' }\n  return $str\n}\n\nfunction Get-MultipleInputs {\n  param($Value, [int]$MaxItems = 50)\n  $items = @()\n  if ($null -eq $Value) { return $items }\n  if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {\n    $items = @($Value | ForEach-Object { if ($_ -is [string]) { $_.Trim() } else { [string]$_ } } | Where-Object { $_ -ne '' })\n  } else {\n    $items = @([string]$Value -split '[,;\\n\\r]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })\n  }\n  return @($items | Select-Object -First $MaxItems)\n}\n\nfunction Get-DryRunFlag {\n  param($Params)\n  if ($Params.PSObject.Properties.Name -contains 'dryRun') { return [bool]$Params.dryRun }\n  return $true  # Default: dry-run enabled (safe)\n}\n\nfunction Get-DryRunLabel {\n  param([bool]$IsDryRun)\n  if ($IsDryRun) { return '[DRY-RUN] ' } else { return '' }\n}\n\nfunction Resolve-ADUsers {\n  param([array]$Identities, [double]$ProgressStart = 0.15, [double]$ProgressEnd = 0.35)\n\n  $resolved = [System.Collections.Generic.List[object]]::new()\n  $idx = 0\n  foreach ($identity in $Identities) {\n    $idx++\n    $pct = $ProgressStart + (($ProgressEnd - $ProgressStart) * $idx / $Identities.Count)\n    Write-XYProgress $pct \"Resolving user '$identity'...\"\n    try {\n      $user = Get-ADUser -Identity $identity -Properties Name, SamAccountName, Enabled,\n        DisplayName, EmailAddress, Department, Title, DistinguishedName,\n        LastLogonDate, PasswordLastSet, LockedOut, AccountExpirationDate,\n        MemberOf, Description -ErrorAction Stop\n      $resolved.Add([PSCustomObject]@{\n        User     = $user\n        Identity = $identity\n        Success  = $true\n        Error    = $null\n      })\n    } catch {\n      $resolved.Add([PSCustomObject]@{\n        User     = $null\n        Identity = $identity\n        Success  = $false\n        Error    = $_.Exception.Message\n      })\n    }\n  }\n  return $resolved\n}\n\nfunction New-RandomPassword {\n  param([int]$Length = 16)\n  if ($Length -lt 8) { $Length = 8 }\n  if ($Length -gt 128) { $Length = 128 }\n\n  $upper   = 'ABCDEFGHJKLMNPQRSTUVWXYZ'\n  $lower   = 'abcdefghjkmnpqrstuvwxyz'\n  $digits  = '23456789'\n  $special = '!@#$%&*-_=+'\n\n  # Ensure at least one of each category\n  $password = [System.Text.StringBuilder]::new()\n  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()\n  $bytes = [byte[]]::new(4)\n\n  $getRandomChar = {\n    param([string]$Charset)\n    $rng.GetBytes($bytes)\n    $idx = [System.BitConverter]::ToUInt32($bytes, 0) % $Charset.Length\n    return $Charset[$idx]\n  }\n\n  [void]$password.Append((& $getRandomChar $upper))\n  [void]$password.Append((& $getRandomChar $lower))\n  [void]$password.Append((& $getRandomChar $digits))\n  [void]$password.Append((& $getRandomChar $special))\n\n  $allChars = $upper + $lower + $digits + $special\n  for ($i = 4; $i -lt $Length; $i++) {\n    [void]$password.Append((& $getRandomChar $allChars))\n  }\n\n  # Shuffle\n  $chars = $password.ToString().ToCharArray()\n  for ($i = $chars.Length - 1; $i -gt 0; $i--) {\n    $rng.GetBytes($bytes)\n    $j = [System.BitConverter]::ToUInt32($bytes, 0) % ($i + 1)\n    $temp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $temp\n  }\n\n  return [string]::new($chars)\n}\n\nfunction Build-UserSummaryRow {\n  param($User, [int]$Index)\n  $enabled = Format-ADValue -Value $User.Enabled -PropertyName 'Enabled'\n  $lastLogon = Format-ADValue -Value $User.LastLogonDate -PropertyName 'LastLogonDate'\n  $dept = if ($User.Department) { $User.Department } else { '-' }\n  return @($Index, $User.Name, $User.SamAccountName, $enabled, $dept, $lastLogon)\n}\n\n#endregion\n\n#region Account Lifecycle Tools\n\nfunction Invoke-CreateUser {\n  param($Params)\n\n  Write-XYProgress 0.10 'Preparing to create user...'\n\n  $firstName     = (Get-Param $Params 'firstName' '').Trim()\n  $lastName      = (Get-Param $Params 'lastName' '').Trim()\n  $samAccount    = (Get-Param $Params 'samAccountName' '').Trim()\n  $upnSuffix     = (Get-Param $Params 'upnSuffix' '').Trim()\n  $password      = (Get-Param $Params 'password' '').Trim()\n  $targetOU      = (Get-Param $Params 'targetOU' '').Trim()\n  $enableAccount = if ($Params.PSObject.Properties.Name -contains 'enabled') { [bool]$Params.enabled } else { $false }\n  $displayName   = (Get-Param $Params 'displayName' '').Trim()\n  $department    = (Get-Param $Params 'department' '').Trim()\n  $title         = (Get-Param $Params 'title' '').Trim()\n  $company       = (Get-Param $Params 'company' '').Trim()\n  $office        = (Get-Param $Params 'office' '').Trim()\n  $manager       = (Get-Param $Params 'manager' '').Trim()\n  $email         = (Get-Param $Params 'email' '').Trim()\n  $description   = (Get-Param $Params 'description' '').Trim()\n  $phone         = (Get-Param $Params 'phone' '').Trim()\n  $streetAddress = (Get-Param $Params 'streetAddress' '').Trim()\n  $city          = (Get-Param $Params 'city' '').Trim()\n  $state         = (Get-Param $Params 'state' '').Trim()\n  $postalCode    = (Get-Param $Params 'postalCode' '').Trim()\n  $country       = (Get-Param $Params 'country' '').Trim()\n  $changePasswordAtLogon = if ($Params.PSObject.Properties.Name -contains 'changePasswordAtLogon') { [bool]$Params.changePasswordAtLogon } else { $true }\n\n  if (-not $firstName) { throw 'First name is required.' }\n  if (-not $lastName) { throw 'Last name is required.' }\n  if (-not $samAccount) { $samAccount = ($firstName.Substring(0,1) + $lastName).ToLower() -replace '[^a-z0-9._-]', '' }\n  if (-not $password) { $password = New-RandomPassword -Length 16 }\n  if (-not $displayName) { $displayName = \"$firstName $lastName\" }\n\n  # Determine UPN\n  if (-not $upnSuffix) {\n    $domain = Get-ADDomain -ErrorAction Stop\n    $upnSuffix = $domain.DNSRoot\n  }\n  $upn = \"$samAccount@$upnSuffix\"\n  $name = \"$firstName $lastName\"\n\n  Write-XYProgress 0.30 'Creating user account...'\n\n  $newUserParams = @{\n    Name                  = $name\n    GivenName             = $firstName\n    Surname               = $lastName\n    SamAccountName        = $samAccount\n    UserPrincipalName     = $upn\n    DisplayName           = $displayName\n    AccountPassword       = (ConvertTo-SecureString $password -AsPlainText -Force)\n    Enabled               = $enableAccount\n    ChangePasswordAtLogon = $changePasswordAtLogon\n  }\n  if ($targetOU) { $newUserParams.Path = $targetOU }\n\n  New-ADUser @newUserParams -ErrorAction Stop\n  Write-XYProgress 0.55 'User account created'\n\n  # Set optional attributes\n  Write-XYProgress 0.60 'Setting additional attributes...'\n  $setParams = @{}\n  if ($department) { $setParams.Department = $department }\n  if ($title) { $setParams.Title = $title }\n  if ($company) { $setParams.Company = $company }\n  if ($office) { $setParams.Office = $office }\n  if ($email) { $setParams.EmailAddress = $email }\n  if ($description) { $setParams.Description = $description }\n  if ($phone) { $setParams.OfficePhone = $phone }\n  if ($streetAddress) { $setParams.StreetAddress = $streetAddress }\n  if ($city) { $setParams.City = $city }\n  if ($state) { $setParams.State = $state }\n  if ($postalCode) { $setParams.PostalCode = $postalCode }\n  if ($country) { $setParams.Country = $country }\n\n  if ($setParams.Count -gt 0) {\n    Set-ADUser -Identity $samAccount @setParams -ErrorAction Stop\n  }\n\n  if ($manager) {\n    try { Set-ADUser -Identity $samAccount -Manager $manager -ErrorAction Stop } catch {}\n  }\n\n  Write-XYProgress 0.80 'Building output...'\n\n  $createdUser = Get-ADUser -Identity $samAccount -Properties * -ErrorAction Stop\n\n  $rows = @(\n    @('Name', $createdUser.Name),\n    @('Username', $createdUser.SamAccountName),\n    @('UPN', $createdUser.UserPrincipalName),\n    @('Display Name', $createdUser.DisplayName),\n    @('Enabled', $(Format-ADValue -Value $createdUser.Enabled -PropertyName 'Enabled')),\n    @('OU', $createdUser.DistinguishedName -replace \"^CN=[^,]+,\", \"\"),\n    @('Department', $(if ($createdUser.Department) { $createdUser.Department } else { '-' })),\n    @('Title', $(if ($createdUser.Title) { $createdUser.Title } else { '-' })),\n    @('Email', $(if ($createdUser.EmailAddress) { $createdUser.EmailAddress } else { '-' })),\n    @('Password', $(if ($Params.PSObject.Properties.Name -contains 'password' -and $Params.password) { '(set as provided)' } else { $password })),\n    @('Must Change Password', $(Format-ADValue -Value $changePasswordAtLogon -PropertyName ''))\n  )\n\n  Write-XY @{ table = @{\n    title   = \"User Created — $($createdUser.Name)\"\n    header  = @('Property', 'Value')\n    rows    = $rows\n    caption = \"User '$samAccount' created successfully\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Create User'; success = $true\n    samAccountName = $samAccount; upn = $upn; name = $name\n    enabled = $enableAccount; dn = $createdUser.DistinguishedName\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-DeleteUser {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  Write-XYProgress 0.10 \"${label}Resolving users...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 \"${label}Processing deletions...\"\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    $pct = 0.40 + (0.45 * $idx / $resolved.Count)\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    Write-XYProgress $pct \"${label}Processing '$($user.SamAccountName)'...\"\n\n    if ($dryRun) {\n      $groupCount = if ($user.MemberOf) { @($user.MemberOf).Count } else { 0 }\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'WOULD DELETE',\n        \"Enabled: $(Format-ADValue $user.Enabled 'Enabled') | Groups: $groupCount | Last Logon: $(Format-ADValue $user.LastLogonDate 'LastLogonDate')\")\n    } else {\n      try {\n        Remove-ADUser -Identity $user.DistinguishedName -Confirm:$false -ErrorAction Stop\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'DELETED', 'Account removed from AD')\n      } catch {\n        $failCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n      }\n    }\n  }\n\n  $modeText = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"$successCount deleted, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Delete User\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$modeText\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Delete User'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-CopyUser {\n  param($Params)\n\n  Write-XYProgress 0.10 'Preparing to copy user...'\n\n  $sourceUser    = (Get-Param $Params 'sourceUser' '').Trim()\n  $firstName     = (Get-Param $Params 'firstName' '').Trim()\n  $lastName      = (Get-Param $Params 'lastName' '').Trim()\n  $samAccount    = (Get-Param $Params 'samAccountName' '').Trim()\n  $password      = (Get-Param $Params 'password' '').Trim()\n  $enableAccount = if ($Params.PSObject.Properties.Name -contains 'enabled') { [bool]$Params.enabled } else { $false }\n  $copyGroups    = if ($Params.PSObject.Properties.Name -contains 'copyGroups') { [bool]$Params.copyGroups } else { $true }\n\n  if (-not $sourceUser) { throw 'Source user (template) is required.' }\n  if (-not $firstName) { throw 'First name is required.' }\n  if (-not $lastName) { throw 'Last name is required.' }\n  if (-not $password) { $password = New-RandomPassword -Length 16 }\n  if (-not $samAccount) { $samAccount = ($firstName.Substring(0,1) + $lastName).ToLower() -replace '[^a-z0-9._-]', '' }\n\n  Write-XYProgress 0.20 \"Loading template user '$sourceUser'...\"\n  $template = Get-ADUser -Identity $sourceUser -Properties Department, Title, Company, Office,\n    Manager, Description, MemberOf, DistinguishedName, UserPrincipalName,\n    StreetAddress, City, State, PostalCode, Country, ScriptPath, HomeDrive,\n    HomeDirectory, ProfilePath -ErrorAction Stop\n\n  Write-XYProgress 0.35 'Creating new user from template...'\n\n  $upnDomain = ($template.UserPrincipalName -split '@')[-1]\n  $upn = \"$samAccount@$upnDomain\"\n  $name = \"$firstName $lastName\"\n  $displayName = \"$firstName $lastName\"\n  $ou = $template.DistinguishedName -replace '^CN=[^,]+,'\n\n  $newUserParams = @{\n    Name              = $name\n    GivenName         = $firstName\n    Surname           = $lastName\n    SamAccountName    = $samAccount\n    UserPrincipalName = $upn\n    DisplayName       = $displayName\n    AccountPassword   = (ConvertTo-SecureString $password -AsPlainText -Force)\n    Enabled           = $enableAccount\n    Path              = $ou\n    ChangePasswordAtLogon = $true\n  }\n\n  New-ADUser @newUserParams -ErrorAction Stop\n  Write-XYProgress 0.50 'User created, copying attributes...'\n\n  # Copy attributes from template\n  $setParams = @{}\n  if ($template.Department)    { $setParams.Department    = $template.Department }\n  if ($template.Title)         { $setParams.Title         = $template.Title }\n  if ($template.Company)       { $setParams.Company       = $template.Company }\n  if ($template.Office)        { $setParams.Office        = $template.Office }\n  if ($template.Description)   { $setParams.Description   = $template.Description }\n  if ($template.StreetAddress) { $setParams.StreetAddress = $template.StreetAddress }\n  if ($template.City)          { $setParams.City          = $template.City }\n  if ($template.State)         { $setParams.State         = $template.State }\n  if ($template.PostalCode)    { $setParams.PostalCode    = $template.PostalCode }\n  if ($template.Country)       { $setParams.Country       = $template.Country }\n  if ($template.ScriptPath)    { $setParams.ScriptPath    = $template.ScriptPath }\n\n  if ($setParams.Count -gt 0) {\n    Set-ADUser -Identity $samAccount @setParams -ErrorAction Stop\n  }\n\n  if ($template.Manager) {\n    try { Set-ADUser -Identity $samAccount -Manager $template.Manager -ErrorAction Stop } catch {}\n  }\n\n  # Copy group memberships\n  $groupsCopied = 0\n  if ($copyGroups -and $template.MemberOf) {\n    Write-XYProgress 0.65 'Copying group memberships...'\n    foreach ($groupDN in $template.MemberOf) {\n      try {\n        Add-ADGroupMember -Identity $groupDN -Members $samAccount -ErrorAction Stop\n        $groupsCopied++\n      } catch {}\n    }\n  }\n\n  Write-XYProgress 0.85 'Building output...'\n\n  $copiedAttrs = @($setParams.Keys) + @(if ($template.Manager) { 'Manager' })\n  $rows = @(\n    @('Template User', \"$($template.Name) ($($template.SamAccountName))\"),\n    @('New User', \"$name ($samAccount)\"),\n    @('UPN', $upn),\n    @('OU', $ou),\n    @('Enabled', $(Format-ADValue -Value $enableAccount -PropertyName '')),\n    @('Attributes Copied', $(if ($copiedAttrs.Count -gt 0) { $copiedAttrs -join ', ' } else { 'None' })),\n    @('Groups Copied', \"$groupsCopied of $(@($template.MemberOf).Count)\"),\n    @('Password', $(if ($Params.PSObject.Properties.Name -contains 'password' -and $Params.password) { '(set as provided)' } else { $password }))\n  )\n\n  Write-XY @{ table = @{\n    title   = \"User Copied — $name\"\n    header  = @('Property', 'Value')\n    rows    = $rows\n    caption = \"User '$samAccount' created from template '$($template.SamAccountName)'\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Copy User'; success = $true\n    sourceUser = $template.SamAccountName; newUser = $samAccount\n    groupsCopied = $groupsCopied; attributesCopied = $copiedAttrs.Count\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-RenameUser {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUser    = (Get-Param $Params 'targetUser' '').Trim()\n  $newSamAccount = (Get-Param $Params 'newSamAccountName' '').Trim()\n  $newUPN        = (Get-Param $Params 'newUPN' '').Trim()\n  $newDisplayName = (Get-Param $Params 'newDisplayName' '').Trim()\n  $newFirstName  = (Get-Param $Params 'newFirstName' '').Trim()\n  $newLastName   = (Get-Param $Params 'newLastName' '').Trim()\n  $newCN         = (Get-Param $Params 'newCN' '').Trim()\n\n  if (-not $targetUser) { throw 'Target user is required.' }\n  if (-not $newSamAccount -and -not $newUPN -and -not $newDisplayName -and -not $newCN -and -not $newFirstName -and -not $newLastName) {\n    throw 'At least one new value must be provided (newSamAccountName, newUPN, newDisplayName, newFirstName, newLastName, or newCN).'\n  }\n\n  Write-XYProgress 0.15 \"${label}Loading user...\"\n  $user = Get-ADUser -Identity $targetUser -Properties DisplayName, UserPrincipalName,\n    GivenName, Surname, SamAccountName -ErrorAction Stop\n\n  Write-XYProgress 0.35 \"${label}Preparing rename...\"\n\n  $changes = @()\n\n  if ($newSamAccount -and $newSamAccount -ne $user.SamAccountName) {\n    $changes += @('SamAccountName', $user.SamAccountName, $newSamAccount)\n  }\n  if ($newUPN -and $newUPN -ne $user.UserPrincipalName) {\n    $changes += @('UPN', $user.UserPrincipalName, $newUPN)\n  }\n  if ($newDisplayName -and $newDisplayName -ne $user.DisplayName) {\n    $changes += @('DisplayName', $(if ($user.DisplayName) { $user.DisplayName } else { '-' }), $newDisplayName)\n  }\n  if ($newFirstName -and $newFirstName -ne $user.GivenName) {\n    $changes += @('GivenName', $(if ($user.GivenName) { $user.GivenName } else { '-' }), $newFirstName)\n  }\n  if ($newLastName -and $newLastName -ne $user.Surname) {\n    $changes += @('Surname', $(if ($user.Surname) { $user.Surname } else { '-' }), $newLastName)\n  }\n  if ($newCN -and $newCN -ne $user.Name) {\n    $changes += @('CN (Name)', $user.Name, $newCN)\n  }\n\n  if ($changes.Count -eq 0) {\n    throw 'No changes detected — all new values match current values.'\n  }\n\n  $displayHeaders = @('Property', 'Current', 'New')\n  $tableRows = @()\n  for ($i = 0; $i -lt $changes.Count; $i += 3) {\n    $tableRows += ,@($changes[$i], $changes[$i+1], $changes[$i+2])\n  }\n\n  if (-not $dryRun) {\n    Write-XYProgress 0.55 'Applying changes...'\n\n    $setParams = @{}\n    if ($newSamAccount -and $newSamAccount -ne $user.SamAccountName) { $setParams.SamAccountName = $newSamAccount }\n    if ($newUPN -and $newUPN -ne $user.UserPrincipalName) { $setParams.UserPrincipalName = $newUPN }\n    if ($newDisplayName -and $newDisplayName -ne $user.DisplayName) { $setParams.DisplayName = $newDisplayName }\n    if ($newFirstName -and $newFirstName -ne $user.GivenName) { $setParams.GivenName = $newFirstName }\n    if ($newLastName -and $newLastName -ne $user.Surname) { $setParams.Surname = $newLastName }\n\n    if ($setParams.Count -gt 0) {\n      Set-ADUser -Identity $user.DistinguishedName @setParams -ErrorAction Stop\n    }\n\n    # CN rename requires Rename-ADObject\n    if ($newCN -and $newCN -ne $user.Name) {\n      Rename-ADObject -Identity $user.DistinguishedName -NewName $newCN -ErrorAction Stop\n    }\n  }\n\n  $modeText = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"$($tableRows.Count) attribute(s) updated\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Rename User — $($user.Name)\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Rename User'; success = $true; dryRun = $dryRun\n    targetUser = $user.SamAccountName; changesCount = $tableRows.Count\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-BulkImport {\n  param($Params, $JobInput)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $defaultOU     = (Get-Param $Params 'targetOU' '').Trim()\n  $enableByDefault = if ($Params.PSObject.Properties.Name -contains 'enabled') { [bool]$Params.enabled } else { $false }\n  $defaultPassword = (Get-Param $Params 'defaultPassword' '').Trim()\n  $changePasswordAtLogon = if ($Params.PSObject.Properties.Name -contains 'changePasswordAtLogon') { [bool]$Params.changePasswordAtLogon } else { $true }\n\n  # Get user data from input (workflow previous step) or params\n  $usersData = Get-Param $Params 'users' $null\n  if (-not $usersData -and $JobInput -and $JobInput.PSObject.Properties.Name -contains 'data') {\n    $usersData = $JobInput.data\n  }\n  if (-not $usersData -or @($usersData).Count -eq 0) {\n    throw 'No user data provided. Provide an array of user objects with at least firstName and lastName.'\n  }\n\n  $users = @($usersData)\n  Write-XYProgress 0.10 \"${label}Processing $($users.Count) user(s)...\"\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($userData in $users) {\n    $idx++\n    $pct = 0.10 + (0.80 * $idx / $users.Count)\n    Write-XYProgress $pct \"${label}Processing user $idx of $($users.Count)...\"\n\n    try {\n      $fn = (Get-Param $userData 'firstName' '').Trim()\n      $ln = (Get-Param $userData 'lastName' '').Trim()\n      if (-not $fn -or -not $ln) { throw 'firstName and lastName required' }\n\n      $sam = (Get-Param $userData 'samAccountName' '').Trim()\n      if (-not $sam) { $sam = ($fn.Substring(0,1) + $ln).ToLower() -replace '[^a-z0-9._-]', '' }\n      $pwd = (Get-Param $userData 'password' $defaultPassword).Trim()\n      if (-not $pwd) { $pwd = New-RandomPassword -Length 16 }\n      $ou = (Get-Param $userData 'targetOU' $defaultOU).Trim()\n      $name = \"$fn $ln\"\n\n      if ($dryRun) {\n        $successCount++\n        $tableRows += ,@($idx, $name, $sam, 'WOULD CREATE', \"OU: $(if ($ou) { $ou } else { '(default)' })\")\n      } else {\n        $upnDomain = (Get-ADDomain).DNSRoot\n        $upnVal = (Get-Param $userData 'upn' '').Trim()\n        if (-not $upnVal) { $upnVal = \"$sam@$upnDomain\" }\n\n        $newParams = @{\n          Name              = $name\n          GivenName         = $fn\n          Surname           = $ln\n          SamAccountName    = $sam\n          UserPrincipalName = $upnVal\n          DisplayName       = $name\n          AccountPassword   = (ConvertTo-SecureString $pwd -AsPlainText -Force)\n          Enabled           = (if ($userData.PSObject.Properties.Name -contains 'enabled') { [bool]$userData.enabled } else { $enableByDefault })\n          ChangePasswordAtLogon = $changePasswordAtLogon\n        }\n        if ($ou) { $newParams.Path = $ou }\n\n        New-ADUser @newParams -ErrorAction Stop\n\n        # Set optional attrs\n        $setP = @{}\n        $optAttrs = @('department', 'title', 'company', 'office', 'email', 'description', 'phone')\n        $adPropMap = @{ 'email' = 'EmailAddress'; 'phone' = 'OfficePhone' }\n        foreach ($attr in $optAttrs) {\n          $val = (Get-Param $userData $attr '').Trim()\n          if ($val) {\n            $adProp = if ($adPropMap.ContainsKey($attr)) { $adPropMap[$attr] } else { (Get-Culture).TextInfo.ToTitleCase($attr) }\n            $setP[$adProp] = $val\n          }\n        }\n        if ($setP.Count -gt 0) { Set-ADUser -Identity $sam @setP -ErrorAction Stop }\n\n        $mgr = (Get-Param $userData 'manager' '').Trim()\n        if ($mgr) { try { Set-ADUser -Identity $sam -Manager $mgr -ErrorAction Stop } catch {} }\n\n        $successCount++\n        $tableRows += ,@($idx, $name, $sam, 'CREATED', \"OU: $(if ($ou) { $ou } else { '(default)' })\")\n      }\n    } catch {\n      $failCount++\n      $uname = if ($fn -and $ln) { \"$fn $ln\" } else { \"User $idx\" }\n      $tableRows += ,@($idx, $uname, $(if ($sam) { $sam } else { '-' }), 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  $modeText = if ($dryRun) { \"DRY-RUN — $successCount would be created, $failCount would fail\" } else { \"$successCount created, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Bulk Import\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Bulk Import'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalUsers = $users.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Account State Tools\n\nfunction Invoke-EnableAccount {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 'Enabling accounts...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    if ($user.Enabled) {\n      $skippedCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'SKIPPED', 'Already enabled')\n      continue\n    }\n\n    try {\n      Enable-ADAccount -Identity $user.DistinguishedName -ErrorAction Stop\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'ENABLED', 'Account enabled successfully')\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Enable Account'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount enabled, $skippedCount already enabled, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Enable Account'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-DisableAccount {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  $removeGroups = if ($Params.PSObject.Properties.Name -contains 'removeGroups') { [bool]$Params.removeGroups } else { $false }\n\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  Write-XYProgress 0.10 \"${label}Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 \"${label}Disabling accounts...\"\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    if (-not $user.Enabled) {\n      $skippedCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'SKIPPED', 'Already disabled')\n      continue\n    }\n\n    if ($dryRun) {\n      $groupCount = if ($user.MemberOf) { @($user.MemberOf).Count } else { 0 }\n      $detail = \"Would disable\"\n      if ($removeGroups) { $detail += \" + remove from $groupCount group(s)\" }\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'WOULD DISABLE', $detail)\n    } else {\n      try {\n        Disable-ADAccount -Identity $user.DistinguishedName -ErrorAction Stop\n        $detail = 'Account disabled'\n\n        if ($removeGroups -and $user.MemberOf) {\n          $removedCount = 0\n          foreach ($groupDN in $user.MemberOf) {\n            try {\n              Remove-ADGroupMember -Identity $groupDN -Members $user.DistinguishedName -Confirm:$false -ErrorAction Stop\n              $removedCount++\n            } catch {}\n          }\n          $detail += \" + removed from $removedCount group(s)\"\n        }\n\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'DISABLED', $detail)\n      } catch {\n        $failCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n      }\n    }\n  }\n\n  $modeText = if ($dryRun) { \"DRY-RUN — no changes made\" } else { \"$successCount disabled, $skippedCount already disabled, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Disable Account\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Disable Account'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalTargets = $targets.Count; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-UnlockAccount {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 'Unlocking accounts...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    if (-not $user.LockedOut) {\n      $skippedCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'SKIPPED', 'Not locked out')\n      continue\n    }\n\n    try {\n      Unlock-ADAccount -Identity $user.DistinguishedName -ErrorAction Stop\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'UNLOCKED', 'Account unlocked successfully')\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Unlock Account'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount unlocked, $skippedCount not locked, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Unlock Account'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-OffboardUser {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  $disabledOU = (Get-Param $Params 'disabledOU' '').Trim()\n  $offboardNote = (Get-Param $Params 'offboardNote' '').Trim()\n  $clearManager = if ($Params.PSObject.Properties.Name -contains 'clearManager') { [bool]$Params.clearManager } else { $true }\n\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  Write-XYProgress 0.10 \"${label}Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.35 \"${label}Processing offboarding...\"\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Actions')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  $dateStamp = (Get-Date).ToString('yyyy-MM-dd')\n  $descSuffix = if ($offboardNote) { \"Offboarded $dateStamp - $offboardNote\" } else { \"Offboarded $dateStamp\" }\n\n  foreach ($r in $resolved) {\n    $idx++\n    $pct = 0.35 + (0.50 * $idx / $resolved.Count)\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    Write-XYProgress $pct \"${label}Offboarding '$($user.SamAccountName)'...\"\n    $actions = [System.Collections.Generic.List[string]]::new()\n\n    if ($dryRun) {\n      if ($user.Enabled) { $actions.Add('Would disable') } else { $actions.Add('Already disabled') }\n      $groupCount = if ($user.MemberOf) { @($user.MemberOf).Count } else { 0 }\n      if ($groupCount -gt 0) { $actions.Add(\"Would remove from $groupCount group(s)\") }\n      if ($clearManager) { $actions.Add('Would clear manager') }\n      if ($disabledOU) { $actions.Add(\"Would move to $disabledOU\") }\n      $actions.Add(\"Would set description: $descSuffix\")\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'WOULD OFFBOARD', ($actions -join ' | '))\n    } else {\n      try {\n        # 1. Disable\n        if ($user.Enabled) {\n          Disable-ADAccount -Identity $user.DistinguishedName -ErrorAction Stop\n          $actions.Add('Disabled')\n        } else {\n          $actions.Add('Already disabled')\n        }\n\n        # 2. Remove from all groups (except Domain Users)\n        if ($user.MemberOf) {\n          $removedCount = 0\n          foreach ($groupDN in $user.MemberOf) {\n            try {\n              Remove-ADGroupMember -Identity $groupDN -Members $user.DistinguishedName -Confirm:$false -ErrorAction Stop\n              $removedCount++\n            } catch {}\n          }\n          $actions.Add(\"Removed from $removedCount group(s)\")\n        }\n\n        # 3. Clear manager\n        if ($clearManager) {\n          try {\n            Set-ADUser -Identity $user.DistinguishedName -Clear Manager -ErrorAction Stop\n            $actions.Add('Manager cleared')\n          } catch {}\n        }\n\n        # 4. Set description\n        $currentDesc = if ($user.Description) { $user.Description } else { '' }\n        $newDesc = if ($currentDesc) { \"$currentDesc | $descSuffix\" } else { $descSuffix }\n        Set-ADUser -Identity $user.DistinguishedName -Description $newDesc -ErrorAction Stop\n        $actions.Add('Description updated')\n\n        # 5. Move to disabled OU\n        if ($disabledOU) {\n          Move-ADObject -Identity $user.DistinguishedName -TargetPath $disabledOU -ErrorAction Stop\n          $actions.Add(\"Moved to $disabledOU\")\n        }\n\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'OFFBOARDED', ($actions -join ' | '))\n      } catch {\n        $failCount++\n        $partialActions = if ($actions.Count -gt 0) { \"Partial: $($actions -join ', ') | \" } else { '' }\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', \"${partialActions}Error: $($_.Exception.Message)\")\n      }\n    }\n  }\n\n  $modeText = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"$successCount offboarded, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Offboard User\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Offboard User'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Password Management Tools\n\nfunction Invoke-ResetPassword {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  $newPassword = (Get-Param $Params 'newPassword' '').Trim()\n  $generateRandom = if ($Params.PSObject.Properties.Name -contains 'generateRandom') { [bool]$Params.generateRandom } else { $false }\n  $passwordLength = [Math]::Max(8, [Math]::Min(128, [int](Get-Param $Params 'passwordLength' '16')))\n  $mustChangeAtLogon = if ($Params.PSObject.Properties.Name -contains 'mustChangeAtLogon') { [bool]$Params.mustChangeAtLogon } else { $true }\n\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n  if (-not $newPassword -and -not $generateRandom) { $generateRandom = $true }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 'Resetting passwords...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Password', 'Must Change')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', '-', '-')\n      continue\n    }\n\n    $user = $r.User\n    $pwd = if ($generateRandom) { New-RandomPassword -Length $passwordLength } else { $newPassword }\n\n    try {\n      Set-ADAccountPassword -Identity $user.DistinguishedName -Reset `\n        -NewPassword (ConvertTo-SecureString $pwd -AsPlainText -Force) -ErrorAction Stop\n\n      if ($mustChangeAtLogon) {\n        Set-ADUser -Identity $user.DistinguishedName -ChangePasswordAtLogon $true -ErrorAction Stop\n      }\n\n      $pwdDisplay = if ($generateRandom) { $pwd } else { '(as provided)' }\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'RESET', $pwdDisplay, $(if ($mustChangeAtLogon) { 'Yes' } else { 'No' }))\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message, '-')\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Reset Password'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount reset, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Reset Password'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-SetPasswordOptions {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  $hasNeverExpires = $Params.PSObject.Properties.Name -contains 'passwordNeverExpires'\n  $hasCannotChange = $Params.PSObject.Properties.Name -contains 'cannotChangePassword'\n  $hasMustChange   = $Params.PSObject.Properties.Name -contains 'mustChangePassword'\n\n  if (-not $hasNeverExpires -and -not $hasCannotChange -and -not $hasMustChange) {\n    throw 'At least one password option must be specified (passwordNeverExpires, cannotChangePassword, mustChangePassword).'\n  }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 'Setting password options...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Changes')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    $changes = @()\n\n    try {\n      if ($hasNeverExpires) {\n        $val = [bool]$Params.passwordNeverExpires\n        Set-ADUser -Identity $user.DistinguishedName -PasswordNeverExpires $val -ErrorAction Stop\n        $changes += \"PasswordNeverExpires=$val\"\n      }\n      if ($hasCannotChange) {\n        $val = [bool]$Params.cannotChangePassword\n        Set-ADUser -Identity $user.DistinguishedName -CannotChangePassword $val -ErrorAction Stop\n        $changes += \"CannotChangePassword=$val\"\n      }\n      if ($hasMustChange) {\n        $val = [bool]$Params.mustChangePassword\n        Set-ADUser -Identity $user.DistinguishedName -ChangePasswordAtLogon $val -ErrorAction Stop\n        $changes += \"ChangePasswordAtLogon=$val\"\n      }\n\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'UPDATED', ($changes -join ' | '))\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Set Password Options'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount updated, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Set Password Options'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Group Management Tools\n\nfunction Invoke-AddToGroup {\n  param($Params)\n\n  $targetUsersInput  = Get-Param $Params 'targetUsers' ''\n  $targetGroupsInput = Get-Param $Params 'targetGroups' ''\n  $users  = @(Get-MultipleInputs $targetUsersInput 50)\n  $groups = @(Get-MultipleInputs $targetGroupsInput 50)\n\n  if ($users.Count -eq 0) { throw 'No target user(s) specified.' }\n  if ($groups.Count -eq 0) { throw 'No target group(s) specified.' }\n\n  Write-XYProgress 0.10 \"Adding $($users.Count) user(s) to $($groups.Count) group(s)...\"\n\n  $displayHeaders = @('#', 'User', 'Group', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($userIdentity in $users) {\n    foreach ($groupIdentity in $groups) {\n      $idx++\n      $pct = 0.10 + (0.80 * $idx / ($users.Count * $groups.Count))\n      Write-XYProgress $pct \"Adding '$userIdentity' to '$groupIdentity'...\"\n\n      try {\n        # Check if already a member\n        $groupObj = Get-ADGroup -Identity $groupIdentity -Properties Members -ErrorAction Stop\n        $userObj = Get-ADUser -Identity $userIdentity -ErrorAction Stop\n        $isMember = $groupObj.Members -contains $userObj.DistinguishedName\n\n        if ($isMember) {\n          $skippedCount++\n          $tableRows += ,@($idx, $userObj.SamAccountName, $groupObj.Name, 'SKIPPED', 'Already a member')\n        } else {\n          Add-ADGroupMember -Identity $groupObj -Members $userObj -ErrorAction Stop\n          $successCount++\n          $tableRows += ,@($idx, $userObj.SamAccountName, $groupObj.Name, 'ADDED', 'Successfully added')\n        }\n      } catch {\n        $failCount++\n        $tableRows += ,@($idx, $userIdentity, $groupIdentity, 'FAILED', $_.Exception.Message)\n      }\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Add to Group'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount added, $skippedCount already members, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Add to Group'; success = ($failCount -eq 0)\n    totalOperations = $idx; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-RemoveFromGroup {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUsersInput  = Get-Param $Params 'targetUsers' ''\n  $targetGroupsInput = Get-Param $Params 'targetGroups' ''\n  $users  = @(Get-MultipleInputs $targetUsersInput 50)\n  $groups = @(Get-MultipleInputs $targetGroupsInput 50)\n\n  if ($users.Count -eq 0) { throw 'No target user(s) specified.' }\n  if ($groups.Count -eq 0) { throw 'No target group(s) specified.' }\n\n  Write-XYProgress 0.10 \"${label}Removing $($users.Count) user(s) from $($groups.Count) group(s)...\"\n\n  $displayHeaders = @('#', 'User', 'Group', 'Status', 'Detail')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($userIdentity in $users) {\n    foreach ($groupIdentity in $groups) {\n      $idx++\n      $pct = 0.10 + (0.80 * $idx / ($users.Count * $groups.Count))\n      Write-XYProgress $pct \"${label}Processing '$userIdentity' from '$groupIdentity'...\"\n\n      try {\n        $groupObj = Get-ADGroup -Identity $groupIdentity -Properties Members -ErrorAction Stop\n        $userObj = Get-ADUser -Identity $userIdentity -ErrorAction Stop\n        $isMember = $groupObj.Members -contains $userObj.DistinguishedName\n\n        if (-not $isMember) {\n          $skippedCount++\n          $tableRows += ,@($idx, $userObj.SamAccountName, $groupObj.Name, 'SKIPPED', 'Not a member')\n        } elseif ($dryRun) {\n          $successCount++\n          $tableRows += ,@($idx, $userObj.SamAccountName, $groupObj.Name, 'WOULD REMOVE', 'Currently a member')\n        } else {\n          Remove-ADGroupMember -Identity $groupObj -Members $userObj -Confirm:$false -ErrorAction Stop\n          $successCount++\n          $tableRows += ,@($idx, $userObj.SamAccountName, $groupObj.Name, 'REMOVED', 'Successfully removed')\n        }\n      } catch {\n        $failCount++\n        $tableRows += ,@($idx, $userIdentity, $groupIdentity, 'FAILED', $_.Exception.Message)\n      }\n    }\n  }\n\n  $modeText = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"$successCount removed, $skippedCount not members, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Remove from Group\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Remove from Group'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalOperations = $idx; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Attribute Management Tools\n\nfunction Invoke-UpdateUser {\n  param($Params)\n\n  $targetUser = (Get-Param $Params 'targetUser' '').Trim()\n  if (-not $targetUser) { throw 'Target user is required.' }\n\n  Write-XYProgress 0.15 \"Loading user '$targetUser'...\"\n  $user = Get-ADUser -Identity $targetUser -Properties DisplayName, Title, Department, Company,\n    Office, Manager, EmailAddress, OfficePhone, Description, StreetAddress,\n    City, State, PostalCode, Country -ErrorAction Stop\n\n  Write-XYProgress 0.35 'Preparing attribute changes...'\n\n  $attrMap = @{\n    'displayName'   = @{ ADProp = 'DisplayName';   Current = $user.DisplayName }\n    'title'         = @{ ADProp = 'Title';          Current = $user.Title }\n    'department'    = @{ ADProp = 'Department';     Current = $user.Department }\n    'company'       = @{ ADProp = 'Company';        Current = $user.Company }\n    'office'        = @{ ADProp = 'Office';         Current = $user.Office }\n    'email'         = @{ ADProp = 'EmailAddress';   Current = $user.EmailAddress }\n    'phone'         = @{ ADProp = 'OfficePhone';    Current = $user.OfficePhone }\n    'description'   = @{ ADProp = 'Description';    Current = $user.Description }\n    'streetAddress' = @{ ADProp = 'StreetAddress';  Current = $user.StreetAddress }\n    'city'          = @{ ADProp = 'City';           Current = $user.City }\n    'state'         = @{ ADProp = 'State';          Current = $user.State }\n    'postalCode'    = @{ ADProp = 'PostalCode';     Current = $user.PostalCode }\n    'country'       = @{ ADProp = 'Country';        Current = $user.Country }\n  }\n\n  $setParams = @{}\n  $changes = @()\n  $manager = (Get-Param $Params 'manager' '').Trim()\n  $clearManager = if ($Params.PSObject.Properties.Name -contains 'clearManager') { [bool]$Params.clearManager } else { $false }\n\n  foreach ($key in $attrMap.Keys) {\n    if ($Params.PSObject.Properties.Name -contains $key) {\n      $newVal = ([string](Get-Param $Params $key '')).Trim()\n      if (-not $newVal) { continue }\n      $current = if ($attrMap[$key].Current) { $attrMap[$key].Current } else { '-' }\n      if ($newVal -ne $current) {\n        $setParams[$attrMap[$key].ADProp] = $newVal\n        $changes += ,@($attrMap[$key].ADProp, $current, $newVal)\n      }\n    }\n  }\n\n  if ($manager) {\n    $currentManager = Format-ADValue -Value $user.Manager -PropertyName 'Manager'\n    $changes += ,@('Manager', $currentManager, $manager)\n  }\n  if ($clearManager -and $user.Manager) {\n    $currentManager = Format-ADValue -Value $user.Manager -PropertyName 'Manager'\n    $changes += ,@('Manager', $currentManager, '(cleared)')\n  }\n\n  if ($changes.Count -eq 0 -and -not $manager -and -not $clearManager) {\n    throw 'No attribute changes specified or all values match current values.'\n  }\n\n  Write-XYProgress 0.55 'Applying changes...'\n\n  if ($setParams.Count -gt 0) {\n    Set-ADUser -Identity $user.DistinguishedName @setParams -ErrorAction Stop\n  }\n  if ($manager) {\n    Set-ADUser -Identity $user.DistinguishedName -Manager $manager -ErrorAction Stop\n  }\n  if ($clearManager -and $user.Manager) {\n    Set-ADUser -Identity $user.DistinguishedName -Clear Manager -ErrorAction Stop\n  }\n\n  Write-XYProgress 0.80 'Building output...'\n\n  $displayHeaders = @('Attribute', 'Previous', 'New')\n  $tableRows = @()\n  foreach ($c in $changes) {\n    $tableRows += ,@($c[0], $c[1], $c[2])\n  }\n\n  Write-XY @{ table = @{\n    title   = \"Update User — $($user.Name)\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$($changes.Count) attribute(s) updated for '$($user.SamAccountName)'\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Update User'; success = $true\n    targetUser = $user.SamAccountName; changesCount = $changes.Count\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-SetExpiration {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  $expirationDate = (Get-Param $Params 'expirationDate' '').Trim()\n  $clearExpiration = if ($Params.PSObject.Properties.Name -contains 'clearExpiration') { [bool]$Params.clearExpiration } else { $false }\n\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n  if (-not $expirationDate -and -not $clearExpiration) { throw 'Provide an expiration date or set clearExpiration to true.' }\n\n  $parsedDate = $null\n  if ($expirationDate -and -not $clearExpiration) {\n    $parsedDate = $null\n    $raw = [string]$expirationDate\n    if ($raw -match '^\\d{10,13}$') {\n      $epoch = [double]$raw\n      if ($epoch -gt 9999999999) { $epoch = $epoch / 1000 }\n      $parsedDate = ([System.DateTimeOffset]::FromUnixTimeSeconds([long]$epoch)).DateTime\n    } else {\n      $formats = @('yyyy-MM-dd', 'yyyy/MM/dd', 'MM/dd/yyyy', 'dd-MM-yyyy', 'yyyy-MM-ddTHH:mm:ss', 'yyyy-MM-ddTHH:mm:ssZ')\n      foreach ($fmt in $formats) {\n        try {\n          $parsedDate = [datetime]::ParseExact($raw, $fmt, [System.Globalization.CultureInfo]::InvariantCulture)\n          break\n        } catch { }\n      }\n      if (-not $parsedDate) {\n        try { $parsedDate = [datetime]::Parse($raw, [System.Globalization.CultureInfo]::InvariantCulture) }\n        catch { throw \"Invalid date format: '$raw'. Use yyyy-MM-dd or select a date from the picker.\" }\n      }\n    }\n  }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 'Setting account expiration...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Expiration')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    try {\n      if ($clearExpiration) {\n        Clear-ADAccountExpiration -Identity $user.DistinguishedName -ErrorAction Stop\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'CLEARED', 'No expiration')\n      } else {\n        Set-ADAccountExpiration -Identity $user.DistinguishedName -DateTime $parsedDate -ErrorAction Stop\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'SET', $parsedDate.ToString('yyyy-MM-dd'))\n      }\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  $actionText = if ($clearExpiration) { 'cleared' } else { \"set to $($parsedDate.ToString('yyyy-MM-dd'))\" }\n  Write-XY @{ table = @{\n    title   = 'Set Expiration'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount $actionText, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Set Expiration'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-MoveUser {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  $targetOU = (Get-Param $Params 'targetOU' '').Trim()\n\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n  if (-not $targetOU) { throw 'Target OU is required. Provide a Distinguished Name (e.g., OU=Users,DC=contoso,DC=com).' }\n\n  Write-XYProgress 0.10 \"${label}Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets\n\n  Write-XYProgress 0.40 \"${label}Moving users...\"\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'From OU', 'To OU')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', '-', $_.Exception.Message)\n      continue\n    }\n\n    $user = $r.User\n    $currentOU = $user.DistinguishedName -replace '^CN=[^,]+,'\n\n    if ($dryRun) {\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'WOULD MOVE', $currentOU, $targetOU)\n    } else {\n      try {\n        Move-ADObject -Identity $user.DistinguishedName -TargetPath $targetOU -ErrorAction Stop\n        $successCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'MOVED', $currentOU, $targetOU)\n      } catch {\n        $failCount++\n        $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $currentOU, $_.Exception.Message)\n      }\n    }\n  }\n\n  $modeText = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"$successCount moved, $failCount failed\" }\n  Write-XY @{ table = @{\n    title   = \"${label}Move User\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = $modeText\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Move User'; success = ($failCount -eq 0); dryRun = $dryRun\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-SetProfile {\n  param($Params)\n\n  $targetUsersInput = Get-Param $Params 'targetUsers' ''\n  $targets = @(Get-MultipleInputs $targetUsersInput 50)\n  if ($targets.Count -eq 0) { throw 'No target user(s) specified.' }\n\n  $homeDirectory = (Get-Param $Params 'homeDirectory' '').Trim()\n  $homeDrive     = (Get-Param $Params 'homeDrive' '').Trim()\n  $profilePath   = (Get-Param $Params 'profilePath' '').Trim()\n  $logonScript   = (Get-Param $Params 'logonScript' '').Trim()\n  $clearHome     = if ($Params.PSObject.Properties.Name -contains 'clearHomeDirectory') { [bool]$Params.clearHomeDirectory } else { $false }\n  $clearProfile  = if ($Params.PSObject.Properties.Name -contains 'clearProfilePath') { [bool]$Params.clearProfilePath } else { $false }\n  $clearScript   = if ($Params.PSObject.Properties.Name -contains 'clearLogonScript') { [bool]$Params.clearLogonScript } else { $false }\n\n  if (-not $homeDirectory -and -not $profilePath -and -not $logonScript -and\n      -not $clearHome -and -not $clearProfile -and -not $clearScript) {\n    throw 'At least one profile setting must be specified.'\n  }\n\n  Write-XYProgress 0.10 \"Resolving $($targets.Count) user(s)...\"\n  $resolved = Resolve-ADUsers -Identities $targets -ProgressStart 0.10 -ProgressEnd 0.30\n\n  Write-XYProgress 0.35 'Setting profile attributes...'\n\n  $displayHeaders = @('#', 'Name', 'Username', 'Status', 'Changes')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0\n  $idx = 0\n\n  foreach ($r in $resolved) {\n    $idx++\n    if (-not $r.Success) {\n      $failCount++\n      $tableRows += ,@($idx, '-', $r.Identity, 'FAILED', \"Not found: $($r.Error)\")\n      continue\n    }\n\n    $user = $r.User\n    $changes = @()\n    $clearAttrs = @()\n\n    try {\n      # Fetch current profile properties\n      $profileUser = Get-ADUser -Identity $user.DistinguishedName -Properties HomeDirectory, HomeDrive, ProfilePath, ScriptPath -ErrorAction Stop\n\n      $setParams = @{}\n\n      # Home directory (supports %username% variable)\n      if ($homeDirectory) {\n        $expandedHome = $homeDirectory -replace '%username%', $user.SamAccountName\n        $setParams.HomeDirectory = $expandedHome\n        $changes += \"HomeDir=$expandedHome\"\n      }\n      if ($homeDrive) {\n        $setParams.HomeDrive = $homeDrive.ToUpper()\n        $changes += \"HomeDrive=$($homeDrive.ToUpper())\"\n      }\n      if ($profilePath) {\n        $expandedProfile = $profilePath -replace '%username%', $user.SamAccountName\n        $setParams.ProfilePath = $expandedProfile\n        $changes += \"ProfilePath=$expandedProfile\"\n      }\n      if ($logonScript) {\n        $setParams.ScriptPath = $logonScript\n        $changes += \"LogonScript=$logonScript\"\n      }\n\n      if ($clearHome) { $clearAttrs += 'HomeDirectory'; $clearAttrs += 'HomeDrive'; $changes += 'HomeDir=cleared' }\n      if ($clearProfile) { $clearAttrs += 'ProfilePath'; $changes += 'ProfilePath=cleared' }\n      if ($clearScript) { $clearAttrs += 'ScriptPath'; $changes += 'LogonScript=cleared' }\n\n      if ($setParams.Count -gt 0) {\n        Set-ADUser -Identity $user.DistinguishedName @setParams -ErrorAction Stop\n      }\n      if ($clearAttrs.Count -gt 0) {\n        Set-ADUser -Identity $user.DistinguishedName -Clear $clearAttrs -ErrorAction Stop\n      }\n\n      $successCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'UPDATED', ($changes -join ' | '))\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $user.Name, $user.SamAccountName, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = 'Set Profile'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount updated, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Set Profile'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-ManageProxyAddresses {\n  param($Params)\n\n  $targetUser = (Get-Param $Params 'targetUser' '').Trim()\n  if (-not $targetUser) { throw 'Target user is required.' }\n\n  $action = (Get-Param $Params 'proxyAction' 'add').ToLower()\n  $addressesInput = Get-Param $Params 'proxyAddresses' ''\n  $addresses = @(Get-MultipleInputs $addressesInput 50)\n  $setPrimary = (Get-Param $Params 'setPrimary' '').Trim()\n\n  if ($addresses.Count -eq 0 -and -not $setPrimary) { throw 'No proxy addresses specified.' }\n\n  Write-XYProgress 0.15 \"Loading user '$targetUser'...\"\n  $user = Get-ADUser -Identity $targetUser -Properties proxyAddresses -ErrorAction Stop\n\n  $currentProxies = @()\n  if ($user.proxyAddresses) { $currentProxies = @($user.proxyAddresses) }\n\n  Write-XYProgress 0.35 \"Managing proxy addresses ($action)...\"\n\n  $changes = @()\n  $displayHeaders = @('#', 'Action', 'Address', 'Status')\n  $tableRows = @()\n  $idx = 0\n\n  if ($action -eq 'add') {\n    foreach ($addr in $addresses) {\n      $idx++\n      # Prefix with smtp: if not already prefixed\n      if ($addr -notmatch '^(smtp|SMTP|SIP|sip|X500|x500):') {\n        $addr = \"smtp:$addr\"\n      }\n      if ($currentProxies -contains $addr) {\n        $tableRows += ,@($idx, 'ADD', $addr, 'SKIPPED — already exists')\n      } else {\n        Set-ADUser -Identity $user.DistinguishedName -Add @{ proxyAddresses = $addr } -ErrorAction Stop\n        $tableRows += ,@($idx, 'ADD', $addr, 'Added')\n        $changes += \"Added: $addr\"\n      }\n    }\n  } elseif ($action -eq 'remove') {\n    foreach ($addr in $addresses) {\n      $idx++\n      # Try to find matching address\n      $found = $currentProxies | Where-Object { $_ -like \"*$addr*\" } | Select-Object -First 1\n      if ($found) {\n        Set-ADUser -Identity $user.DistinguishedName -Remove @{ proxyAddresses = $found } -ErrorAction Stop\n        $tableRows += ,@($idx, 'REMOVE', $found, 'Removed')\n        $changes += \"Removed: $found\"\n      } else {\n        $tableRows += ,@($idx, 'REMOVE', $addr, 'SKIPPED — not found')\n      }\n    }\n  }\n\n  # Set primary (SMTP: uppercase = primary)\n  if ($setPrimary) {\n    $idx++\n    # Demote current primary\n    $currentPrimary = $currentProxies | Where-Object { $_ -cmatch '^SMTP:' } | Select-Object -First 1\n    if ($currentPrimary) {\n      $demoted = $currentPrimary -replace '^SMTP:', 'smtp:'\n      Set-ADUser -Identity $user.DistinguishedName -Remove @{ proxyAddresses = $currentPrimary } -ErrorAction Stop\n      Set-ADUser -Identity $user.DistinguishedName -Add @{ proxyAddresses = $demoted } -ErrorAction Stop\n    }\n    # Promote new primary\n    $newPrimary = \"SMTP:$setPrimary\"\n    $existingSmtp = $currentProxies | Where-Object { $_ -eq \"smtp:$setPrimary\" } | Select-Object -First 1\n    if ($existingSmtp) {\n      Set-ADUser -Identity $user.DistinguishedName -Remove @{ proxyAddresses = $existingSmtp } -ErrorAction Stop\n    }\n    Set-ADUser -Identity $user.DistinguishedName -Add @{ proxyAddresses = $newPrimary } -ErrorAction Stop\n    $tableRows += ,@($idx, 'PRIMARY', $newPrimary, 'Set as primary')\n    $changes += \"Primary: $newPrimary\"\n  }\n\n  Write-XY @{ table = @{\n    title   = \"Manage Proxy Addresses — $($user.Name)\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$($changes.Count) change(s) applied to '$($user.SamAccountName)'\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Manage Proxy Addresses'; success = $true\n    targetUser = $user.SamAccountName; changesCount = $changes.Count\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Main Entry Point\n\ntry {\n  $job = Read-JobFromStdin\n  $Params = $job.params\n  $tool = if ($Params.PSObject.Properties.Name -contains 'tool') { $Params.tool } else { 'createUser' }\n  $Cwd = if ($job.PSObject.Properties.Name -contains 'cwd') { $job.cwd } else { $null }\n  if ($Cwd -and (Test-Path $Cwd -PathType Container)) { Set-Location $Cwd }\n\n  Write-XYProgress 0.02 'Starting AD Users...'\n\n  # Check AD module\n  Assert-ActiveDirectoryModule\n\n  $result = $null\n  switch ($tool) {\n    # Account Lifecycle\n    'createUser'          { $result = Invoke-CreateUser -Params $Params }\n    'deleteUser'          { $result = Invoke-DeleteUser -Params $Params }\n    'copyUser'            { $result = Invoke-CopyUser -Params $Params }\n    'renameUser'          { $result = Invoke-RenameUser -Params $Params }\n    'bulkImport'          { $result = Invoke-BulkImport -Params $Params -JobInput $job }\n\n    # Account State\n    'enableAccount'       { $result = Invoke-EnableAccount -Params $Params }\n    'disableAccount'      { $result = Invoke-DisableAccount -Params $Params }\n    'unlockAccount'       { $result = Invoke-UnlockAccount -Params $Params }\n    'offboardUser'        { $result = Invoke-OffboardUser -Params $Params }\n\n    # Password Management\n    'resetPassword'       { $result = Invoke-ResetPassword -Params $Params }\n    'setPasswordOptions'  { $result = Invoke-SetPasswordOptions -Params $Params }\n\n    # Group Management\n    'addToGroup'          { $result = Invoke-AddToGroup -Params $Params }\n    'removeFromGroup'     { $result = Invoke-RemoveFromGroup -Params $Params }\n\n    # Attribute Management\n    'updateUser'          { $result = Invoke-UpdateUser -Params $Params }\n    'setExpiration'       { $result = Invoke-SetExpiration -Params $Params }\n    'moveUser'            { $result = Invoke-MoveUser -Params $Params }\n    'setProfile'          { $result = Invoke-SetProfile -Params $Params }\n    'manageProxyAddresses' { $result = Invoke-ManageProxyAddresses -Params $Params }\n\n    default               { throw \"Unknown tool: $tool\" }\n  }\n\n  # Ensure generatedFiles is an array\n  $filesArray = @()\n  if ($result.PSObject.Properties['generatedFiles'] -and $result.generatedFiles) {\n    $filesArray = @($result.generatedFiles)\n  }\n\n  $desc = if ($result.PSObject.Properties['totalTargets']) {\n    \"$($result.tool): $($result.successCount)/$($result.totalTargets) succeeded\"\n  } elseif ($result.PSObject.Properties['successCount']) {\n    \"$($result.tool): $($result.successCount) succeeded\"\n  } else {\n    \"$($result.tool) completed successfully\"\n  }\n\n  Write-XYSuccess -Data $result -Files $filesArray -Description $desc\n  exit 0\n}\ncatch {\n  Write-XYError -Code 1 -Description $_.Exception.Message\n  exit 1\n}\n\n#endregion\n",
+        "params": [{
+          "id": "tool",
+          "title": "Tool",
+          "type": "toolset",
+          "caption": "Select an AD user management tool.",
+          "locked": false,
+          "data": {
+            "tools": [
+              {
+                "id": "createUser",
+                "title": "Create User",
+                "description": "Create a new AD user account with full attribute support.",
+                "fields": [
+                  {
+                    "id": "firstName",
+                    "title": "First Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Required. Given name of the user."
+                  },
+                  {
+                    "id": "lastName",
+                    "title": "Last Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Required. Surname of the user."
+                  },
+                  {
+                    "id": "samAccountName",
+                    "title": "Username (SAM)",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Optional. Auto-generated from first initial + last name if empty."
+                  },
+                  {
+                    "id": "password",
+                    "title": "Password",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Optional. A secure random password is generated if empty."
+                  },
+                  {
+                    "id": "targetOU",
+                    "title": "Target OU",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Distinguished Name of the OU to create the user in."
+                  },
+                  {
+                    "id": "enabled",
+                    "title": "Enable Account",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Enable the account immediately after creation."
+                  },
+                  {
+                    "id": "changePasswordAtLogon",
+                    "title": "Must Change Password",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Require password change at first logon."
+                  },
+                  {
+                    "id": "department",
+                    "title": "Department",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Department name."
+                  },
+                  {
+                    "id": "title",
+                    "title": "Job Title",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Job title."
+                  },
+                  {
+                    "id": "company",
+                    "title": "Company",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Company name."
+                  },
+                  {
+                    "id": "office",
+                    "title": "Office",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Office location."
+                  },
+                  {
+                    "id": "email",
+                    "title": "Email",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Email address."
+                  },
+                  {
+                    "id": "manager",
+                    "title": "Manager",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Manager SamAccountName or DN."
+                  },
+                  {
+                    "id": "description",
+                    "title": "Description",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Account description."
+                  }
+                ]
+              },
+              {
+                "id": "deleteUser",
+                "title": "Delete User",
+                "description": "Permanently delete user accounts from AD. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview changes without executing. Disable to actually delete."
+                  }
+                ]
+              },
+              {
+                "id": "copyUser",
+                "title": "Copy User",
+                "description": "Create a new user by copying attributes and groups from a template.",
+                "fields": [
+                  {
+                    "id": "sourceUser",
+                    "title": "Source (Template) User",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName or DN of the user to copy from."
+                  },
+                  {
+                    "id": "firstName",
+                    "title": "First Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Required. First name of the new user."
+                  },
+                  {
+                    "id": "lastName",
+                    "title": "Last Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Required. Last name of the new user."
+                  },
+                  {
+                    "id": "samAccountName",
+                    "title": "Username (SAM)",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Optional. Auto-generated if empty."
+                  },
+                  {
+                    "id": "password",
+                    "title": "Password",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Optional. Random password generated if empty."
+                  },
+                  {
+                    "id": "enabled",
+                    "title": "Enable Account",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Enable the new account immediately."
+                  },
+                  {
+                    "id": "copyGroups",
+                    "title": "Copy Group Memberships",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Copy all group memberships from the template."
+                  }
+                ]
+              },
+              {
+                "id": "renameUser",
+                "title": "Rename User",
+                "description": "Change name, username, UPN, or display name. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUser",
+                    "title": "Target User",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Current SamAccountName or DN."
+                  },
+                  {
+                    "id": "newSamAccountName",
+                    "title": "New Username (SAM)",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "newUPN",
+                    "title": "New UPN",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "newDisplayName",
+                    "title": "New Display Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "newFirstName",
+                    "title": "New First Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "newLastName",
+                    "title": "New Last Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "newCN",
+                    "title": "New CN (Common Name)",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Leave empty to keep current."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview changes without executing."
+                  }
+                ]
+              },
+              {
+                "id": "bulkImport",
+                "title": "Bulk Import",
+                "description": "Create multiple users from an array of user data. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetOU",
+                    "title": "Default Target OU",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Default OU for new users."
+                  },
+                  {
+                    "id": "enabled",
+                    "title": "Enable Accounts",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Enable accounts by default."
+                  },
+                  {
+                    "id": "changePasswordAtLogon",
+                    "title": "Must Change Password",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Require password change at first logon."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview import without creating accounts."
+                  }
+                ]
+              },
+              {
+                "id": "enableAccount",
+                "title": "Enable Account",
+                "description": "Enable one or more disabled user accounts.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  }
+                ]
+              },
+              {
+                "id": "disableAccount",
+                "title": "Disable Account",
+                "description": "Disable user accounts. Optionally remove groups. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "removeGroups",
+                    "title": "Remove Group Memberships",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Also remove the user from all groups."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview changes without executing."
+                  }
+                ]
+              },
+              {
+                "id": "unlockAccount",
+                "title": "Unlock Account",
+                "description": "Unlock one or more locked-out user accounts.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  }
+                ]
+              },
+              {
+                "id": "offboardUser",
+                "title": "Offboard User",
+                "description": "Full offboarding: disable, remove groups, clear manager, move to disabled OU. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "disabledOU",
+                    "title": "Disabled Users OU",
+                    "type": "text",
+                    "value": "",
+                    "caption": "DN of OU to move offboarded users to. Leave empty to skip move."
+                  },
+                  {
+                    "id": "offboardNote",
+                    "title": "Offboard Note",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Optional note appended to the user description."
+                  },
+                  {
+                    "id": "clearManager",
+                    "title": "Clear Manager",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Remove the manager assignment."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview offboarding without executing."
+                  }
+                ]
+              },
+              {
+                "id": "resetPassword",
+                "title": "Reset Password",
+                "description": "Reset passwords for one or more user accounts.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "newPassword",
+                    "title": "New Password",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Set a specific password. Leave empty for random generation."
+                  },
+                  {
+                    "id": "generateRandom",
+                    "title": "Generate Random",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Generate a secure random password for each user."
+                  },
+                  {
+                    "id": "passwordLength",
+                    "title": "Password Length",
+                    "type": "text",
+                    "value": 16,
+                    "caption": "Length of generated random password (8-128).",
+                    "variant": "number"
+                  },
+                  {
+                    "id": "mustChangeAtLogon",
+                    "title": "Must Change at Logon",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Require password change at next logon."
+                  }
+                ]
+              },
+              {
+                "id": "setPasswordOptions",
+                "title": "Set Password Options",
+                "description": "Configure password policies per user.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "passwordNeverExpires",
+                    "title": "Password Never Expires",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Set password to never expire."
+                  },
+                  {
+                    "id": "cannotChangePassword",
+                    "title": "Cannot Change Password",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Prevent user from changing their password."
+                  },
+                  {
+                    "id": "mustChangePassword",
+                    "title": "Must Change Password",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Force password change at next logon."
+                  }
+                ]
+              },
+              {
+                "id": "addToGroup",
+                "title": "Add to Group",
+                "description": "Add one or more users to one or more AD groups.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "targetGroups",
+                    "title": "Target Groups",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Group name(s) — comma-separated for multiple."
+                  }
+                ]
+              },
+              {
+                "id": "removeFromGroup",
+                "title": "Remove from Group",
+                "description": "Remove users from AD groups. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "targetGroups",
+                    "title": "Target Groups",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Group name(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview changes without executing."
+                  }
+                ]
+              },
+              {
+                "id": "updateUser",
+                "title": "Update User",
+                "description": "Update one or more attributes of an existing user.",
+                "fields": [
+                  {
+                    "id": "targetUser",
+                    "title": "Target User",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName or DN of the user to update."
+                  },
+                  {
+                    "id": "displayName",
+                    "title": "Display Name",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New display name (leave empty to skip)."
+                  },
+                  {
+                    "id": "department",
+                    "title": "Department",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New department."
+                  },
+                  {
+                    "id": "title",
+                    "title": "Job Title",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New job title."
+                  },
+                  {
+                    "id": "company",
+                    "title": "Company",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New company."
+                  },
+                  {
+                    "id": "office",
+                    "title": "Office",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New office location."
+                  },
+                  {
+                    "id": "email",
+                    "title": "Email",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New email address."
+                  },
+                  {
+                    "id": "phone",
+                    "title": "Phone",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New phone number."
+                  },
+                  {
+                    "id": "manager",
+                    "title": "Manager",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New manager SamAccountName or DN."
+                  },
+                  {
+                    "id": "description",
+                    "title": "Description",
+                    "type": "text",
+                    "value": "",
+                    "caption": "New description."
+                  }
+                ]
+              },
+              {
+                "id": "setExpiration",
+                "title": "Set Expiration",
+                "description": "Set or clear account expiration date.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "expirationDate",
+                    "title": "Expiration Date",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Select the account expiration date.",
+                    "variant": "date"
+                  },
+                  {
+                    "id": "clearExpiration",
+                    "title": "Clear Expiration",
+                    "type": "checkbox",
+                    "value": false,
+                    "caption": "Remove expiration date instead of setting one."
+                  }
+                ]
+              },
+              {
+                "id": "moveUser",
+                "title": "Move User",
+                "description": "Move users to a different OU. Defaults to dry-run.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "targetOU",
+                    "title": "Target OU",
+                    "type": "text",
+                    "value": "",
+                    "caption": "DN of the destination OU."
+                  },
+                  {
+                    "id": "dryRun",
+                    "title": "Dry Run",
+                    "type": "checkbox",
+                    "value": true,
+                    "caption": "Preview changes without executing."
+                  }
+                ]
+              },
+              {
+                "id": "setProfile",
+                "title": "Set Profile",
+                "description": "Set home directory, profile path, or logon script.",
+                "fields": [
+                  {
+                    "id": "targetUsers",
+                    "title": "Target Users",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName(s) — comma-separated for multiple."
+                  },
+                  {
+                    "id": "homeDirectory",
+                    "title": "Home Directory",
+                    "type": "text",
+                    "value": "",
+                    "caption": "UNC path. Use %username% as variable."
+                  },
+                  {
+                    "id": "homeDrive",
+                    "title": "Home Drive Letter",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Drive letter (e.g. H:)."
+                  },
+                  {
+                    "id": "profilePath",
+                    "title": "Profile Path",
+                    "type": "text",
+                    "value": "",
+                    "caption": "UNC path for roaming profile."
+                  },
+                  {
+                    "id": "logonScript",
+                    "title": "Logon Script",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Name of the logon script."
+                  }
+                ]
+              },
+              {
+                "id": "manageProxyAddresses",
+                "title": "Manage Proxy Addresses",
+                "description": "Add, remove, or change primary SMTP proxy addresses.",
+                "fields": [
+                  {
+                    "id": "targetUser",
+                    "title": "Target User",
+                    "type": "text",
+                    "value": "",
+                    "caption": "SamAccountName or DN of the user."
+                  },
+                  {
+                    "id": "proxyAction",
+                    "title": "Action",
+                    "type": "select",
+                    "value": "Add [add], Remove [remove]",
+                    "caption": "Add or remove proxy addresses."
+                  },
+                  {
+                    "id": "proxyAddresses",
+                    "title": "Proxy Addresses",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Email address(es) — comma-separated."
+                  },
+                  {
+                    "id": "setPrimary",
+                    "title": "Set Primary SMTP",
+                    "type": "text",
+                    "value": "",
+                    "caption": "Set this as the primary (reply-to) SMTP address."
+                  }
+                ]
+              }
+            ]
+          }
+        }],
+        "notes": "",
+        "icon": "account-cog-outline",
+        "uid": "",
+        "gid": "",
+        "kill": "none",
+        "runner": false
+      }
+    }
+  ]
+}
